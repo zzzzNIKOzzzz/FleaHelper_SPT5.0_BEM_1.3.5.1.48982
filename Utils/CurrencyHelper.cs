@@ -10,4 +10,10 @@ public static class CurrencyHelper
 
     public static int ConvertToUSD(float roublePrice) => Mathf.RoundToInt(roublePrice / 148f);
     public static int ConvertToEUR(float roublePrice) => Mathf.RoundToInt(roublePrice / 155f);
+    public static string GetSymbol(EPostingCurrency currency) => currency switch
+    {
+        EPostingCurrency.USD => "$",
+        EPostingCurrency.EUR => "€",
+        _                    => "₽"
+    };
 }

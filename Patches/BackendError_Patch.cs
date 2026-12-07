@@ -1,6 +1,6 @@
 using System.Collections.Generic;
 using System.Reflection;
-using System.Linq; // <--- Добавь эту строку
+using System.Linq;
 using HarmonyLib;
 
 namespace FleaHelper.Patches
@@ -10,64 +10,91 @@ namespace FleaHelper.Patches
     {
         static IEnumerable<MethodBase> TargetMethods()
         {
-            // 1. Перебираем все методы в PreloaderUI с именем ShowErrorScreen
+            // 1. PreloaderUI.ShowErrorScreen
             var preloaderType = AccessTools.TypeByName("EFT.UI.PreloaderUI");
             if (preloaderType != null)
             {
-                foreach (var method in preloaderType.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static))
+                foreach (var method in preloaderType.GetMethods(
+                    BindingFlags.Public | BindingFlags.NonPublic |
+                    BindingFlags.Instance | BindingFlags.Static))
                 {
-                    if (method.Name == "ShowErrorScreen")
+                    if (method.Name != "ShowErrorScreen") continue;
+
+                    // Пропускаем generic-методы, чтобы не провоцировать предупреждения Il2CppInterop
+                    if (method.IsGenericMethod || (method.DeclaringType?.IsGenericType ?? false))
                     {
-                        FleaHelperPlugin.Log.LogInfo($"[FleaHelper] Найден метод для патча: PreloaderUI.ShowErrorScreen({string.Join(", ", method.GetParameters().Select(p => p.ParameterType.Name))})");
-                        yield return method;
+                        FleaHelperPlugin.Log.LogDebug(
+                            $"[FleaHelper] Пропущен generic-метод: PreloaderUI.ShowErrorScreen");
+                        continue;
                     }
+
+                    FleaHelperPlugin.Log.LogInfo(
+                        $"[FleaHelper] Найден метод для патча: PreloaderUI.ShowErrorScreen(" +
+                        $"{string.Join(", ", method.GetParameters().Select(p => p.ParameterType.Name))})");
+                    yield return method;
                 }
             }
 
-            // 2. Перебираем все методы в MessageWindow с именем Show
+            // 2. MessageWindow.Show
             var messageWindowType = AccessTools.TypeByName("EFT.UI.MessageWindow");
             if (messageWindowType != null)
             {
-                foreach (var method in messageWindowType.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static))
+                foreach (var method in messageWindowType.GetMethods(
+                    BindingFlags.Public | BindingFlags.NonPublic |
+                    BindingFlags.Instance | BindingFlags.Static))
                 {
-                    if (method.Name == "Show")
+                    if (method.Name != "Show") continue;
+
+                    // Пропускаем generic-методы
+                    if (method.IsGenericMethod || (method.DeclaringType?.IsGenericType ?? false))
                     {
-                        FleaHelperPlugin.Log.LogInfo($"[FleaHelper] Найден метод для патча: MessageWindow.Show({string.Join(", ", method.GetParameters().Select(p => p.ParameterType.Name))})");
-                        yield return method;
+                        FleaHelperPlugin.Log.LogDebug(
+                            $"[FleaHelper] Пропущен generic-метод: MessageWindow.Show");
+                        continue;
                     }
+
+                    // Пропускаем методы с большим числом параметров (они часто inlined)
+                    if (method.GetParameters().Length > 5)
+                    {
+                        FleaHelperPlugin.Log.LogDebug(
+                            $"[FleaHelper] Пропущен потенциально inlined метод: MessageWindow.Show(" +
+                            $"{string.Join(", ", method.GetParameters().Select(p => p.ParameterType.Name))})");
+                        continue;
+                    }
+
+                    FleaHelperPlugin.Log.LogInfo(
+                        $"[FleaHelper] Найден метод для патча: MessageWindow.Show(" +
+                        $"{string.Join(", ", method.GetParameters().Select(p => p.ParameterType.Name))})");
+                    yield return method;
                 }
             }
         }
 
-        // Prefix выполняется ДО того, как игра покажет окно
+        [HarmonyPrefix]
         static bool Prefix(object[] __args)
         {
             try
             {
-                // Перебираем все аргументы метода (обычно это title и message)
                 foreach (var arg in __args)
                 {
                     if (arg is string str)
                     {
-                        // Если в тексте окна есть упоминание барахолки или нашей ошибки
-                        if (str.Contains("Unable to trade") || 
-                            str.Contains("flea market") || 
+                        if (str.Contains("Unable to trade") ||
+                            str.Contains("flea market") ||
                             str.Contains("before level"))
                         {
-                            FleaHelperPlugin.Log.LogInfo("[FleaHelper] Перехвачено окно ошибки бэкенда: " + str);
-                            
-                            // Показываем наше уведомление
-                            FleaHelperPlugin.ShowNotification("Предмет невозможно продать (ограничение сервера)");
-                            
-                            // Возвращаем false, чтобы ОТМЕНИТЬ показ стандартного черного окна
-                            return false; 
+                            FleaHelperPlugin.Log.LogInfo(
+                                "[FleaHelper] Перехвачено окно ошибки бэкенда: " + str);
+
+                            FleaHelperPlugin.ShowNotification(
+                                "Предмет невозможно продать (ограничение сервера)");
+                            return false;
                         }
                     }
                 }
             }
             catch { }
-            
-            // Если это какая-то другая ошибка, пропускаем её (показываем стандартное окно)
+
             return true;
         }
     }

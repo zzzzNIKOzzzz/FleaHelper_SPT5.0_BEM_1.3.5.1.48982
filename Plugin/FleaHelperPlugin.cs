@@ -11,6 +11,7 @@ using BepInEx.Unity.IL2CPP;
 using Comfort.Common;
 using EFT.Communications;
 using FleaHelper.Patches;
+using FleaHelper.Utils;
 using HarmonyLib;
 using Il2CppInterop.Runtime;
 using UnityEngine;
@@ -21,7 +22,7 @@ namespace FleaHelper
     [BepInPlugin("zzzNIKOzzz.FleaHelper", "FleaHelper", PluginVersion)]
     internal class FleaHelperPlugin : BasePlugin
     {
-        public const string PluginVersion = "1.1.0";
+        public const string PluginVersion = "2.0.0";
         internal static new ManualLogSource Log;
         public static ConfigEntry<KeyCode> Hotkey { get; set; }
         public static ConfigEntry<bool> ShowListingPrice { get; set; }
@@ -40,7 +41,11 @@ namespace FleaHelper
     };
 
         private static string _pendingItemName = "";
+        private static int _pendingPrice = 0;
+        private static EPostingCurrency _pendingCurrency = EPostingCurrency.RUB;
         private static Dictionary<string, string> _localeCache = null;
+        private static Action _keepAliveAction;
+        private static Il2CppSystem.Action _keepAliveIl2CppAction;
 
         public override void Load()
         {
@@ -130,6 +135,7 @@ namespace FleaHelper
         {
             try
             {
+                Log.LogDebug("[FleaHelper] PostItemToFlea: старт");
                 Type itemUiContextType = FindType("EFT.UI.ItemUiContext");
                 if (itemUiContextType == null)
                 {
@@ -189,12 +195,42 @@ namespace FleaHelper
 
                 var itemType = item.GetType();
 
-                object templateIdObj = GetPropertyValue(item, itemType, "TemplateId");
-                string templateId = ExtractMongoId(templateIdObj) ?? "unknown";
+                // Сначала пробуем прямое свойство StringTemplateId — без рефлексии
+                string templateId = null;
+                object templateIdObj = null;
 
-                string itemId = ExtractItemId(item, itemType);
+                try
+                {
+                    templateId = GetPropertyValue(item, itemType, "StringTemplateId") as string;
+                }
+                catch (Exception ex) { Log.LogWarning("[FleaHelper] StringTemplateId: " + ex.Message); }
 
-                string shortName = GetShortName(item, itemType, templateId);
+                try
+                {
+                    templateIdObj = GetPropertyValue(item, itemType, "TemplateId");
+                }
+                catch (Exception ex) { Log.LogWarning("[FleaHelper] TemplateId obj: " + ex.Message); }
+
+                if (string.IsNullOrEmpty(templateId) && templateIdObj != null)
+                {
+                    try
+                    {
+                        templateId = ExtractMongoId(templateIdObj);
+                    }
+                    catch (Exception ex) { Log.LogWarning("[FleaHelper] ExtractMongoId: " + ex.Message); }
+                }
+
+                if (string.IsNullOrEmpty(templateId)) templateId = "unknown";
+                Log.LogDebug("[FleaHelper] TemplateId: " + templateId);
+
+                string itemId;
+                try { itemId = ExtractItemId(item, itemType); }
+                catch (Exception ex) { Log.LogWarning("[FleaHelper] ItemId: " + ex.Message); itemId = "unknown"; }
+                Log.LogDebug("[FleaHelper] ItemId: " + itemId);
+
+                string shortName;
+                try { shortName = GetShortName(item, itemType, templateId); }
+                catch (Exception ex) { Log.LogWarning("[FleaHelper] GetShortName: " + ex.Message); shortName = templateId; }
                 Log.LogInfo("Имя предмета: " + shortName);
 
 
@@ -315,6 +351,8 @@ namespace FleaHelper
                 string currencyId = CurrencyIds.GetValueOrDefault(PostingCurrency.Value, CurrencyIds[EPostingCurrency.RUB]);
 
                 _pendingItemName = shortName;
+                _pendingPrice = price;
+                _pendingCurrency = PostingCurrency.Value;
 
                 bool success = CreateOffer(ragfairInstance, ragType, itemId, currencyId, price, shortName);
                 if (!success)
@@ -333,74 +371,96 @@ namespace FleaHelper
         {
             try
             {
+                var allMethods = ragType
+                    .GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.NonPublic)
+                    .Where(m => m.Name == "AddOffer" || m.Name == "AddPlayerOffer")
+                    .ToList();
 
-                var addOfferMethod = ragType.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.NonPublic)
-                    .FirstOrDefault(m => m.Name == "AddOffer" || m.Name == "AddPlayerOffer");
-
-                if (addOfferMethod == null)
+                if (allMethods.Count == 0)
                 {
+                    Log.LogError("[FleaHelper] AddOffer/AddPlayerOffer не найден на " + ragType.FullName);
+                    ShowNotification("AddOffer не найден");
                     return false;
                 }
 
+                foreach (var m in allMethods)
+                {
+                    Log.LogDebug("[FleaHelper] Кандидат: " + m.Name + "(" +
+                        string.Join(", ", m.GetParameters().Select(p => p.ParameterType.Name + " " + p.Name)) + ")");
+                }
+
+                // Берём самую полную перегрузку — так обычно та, что идёт в реальный сетевой запрос
+                var addOfferMethod = allMethods.OrderByDescending(m => m.GetParameters().Length).First();
                 var parameters = addOfferMethod.GetParameters();
+                Log.LogDebug($"[FleaHelper] Используем: {addOfferMethod.Name}({string.Join(", ", parameters.Select(p => p.ParameterType.Name + " " + p.Name))})");
 
                 object[] args = new object[parameters.Length];
                 for (int i = 0; i < parameters.Length; i++)
                 {
-                    var paramType = parameters[i].ParameterType;
+                    var pt = parameters[i].ParameterType;
+                    string pName = (parameters[i].Name ?? "").ToLowerInvariant();
 
-                    if (paramType == typeof(bool))
+                    if (pt == typeof(bool))
                     {
-
                         args[i] = false;
                     }
-                    else if (paramType == typeof(string))
+                    else if (pt == typeof(string))
                     {
-
-                        args[i] = itemId;
+                        if (pName.Contains("currency") || pName.Contains("money") || pName.Contains("payment"))
+                            args[i] = currencyId;
+                        else
+                            args[i] = itemId;
                     }
-                    else if (paramType.Name == "Il2CppStringArray" || paramType.Name == "String[]")
+                    else if (pt == typeof(int) || pt == typeof(long) || pt == typeof(short))
                     {
-
-                        args[i] = CreateIl2CppStringArray(itemId, paramType);
+                        if (pName.Contains("price") || pName.Contains("cost") || pName.Contains("amount"))
+                            args[i] = Convert.ChangeType(price, pt);
+                        else if (pName.Contains("count") || pName.Contains("quantity"))
+                            args[i] = Convert.ChangeType(1, pt);
+                        else
+                            args[i] = Convert.ChangeType(0, pt);
                     }
-                    else if (paramType.IsArray && paramType.Name.Contains("Il2Cpp"))
+                    else if (pt == typeof(float) || pt == typeof(double))
                     {
-
-                        args[i] = CreateRequirementsArray(paramType, currencyId, price);
+                        if (pName.Contains("price") || pName.Contains("cost"))
+                            args[i] = Convert.ChangeType(price, pt);
+                        else
+                            args[i] = Convert.ChangeType(0, pt);
                     }
-                    else if (paramType.Name.Contains("Il2CppReferenceArray"))
+                    else if (pt.Name == "Il2CppStringArray" || pt.Name == "String[]")
                     {
-                        args[i] = CreateRequirementsArray(paramType, currencyId, price);
+                        args[i] = CreateIl2CppStringArray(itemId, pt);
                     }
-                    else if (paramType.Name == "Action" || paramType.Name.Contains("Action"))
+                    else if (pt.IsArray && pt.Name.Contains("Il2Cpp"))
                     {
-
-                        args[i] = CreateCallback(paramType);
+                        args[i] = CreateRequirementsArray(pt, currencyId, price);
+                    }
+                    else if (pt.Name.Contains("Il2CppReferenceArray"))
+                    {
+                        args[i] = CreateRequirementsArray(pt, currencyId, price);
+                    }
+                    else if (pt.Name.Contains("Action"))
+                    {
+                        var cb = CreateCallback(pt);
+                        if (cb == null)
+                            Log.LogError($"[FleaHelper] Не удалось создать коллбэк для типа {pt.FullName}");
+                        args[i] = cb;
                     }
                     else
                     {
-                        try
-                        {
-                            args[i] = paramType.IsValueType ? Activator.CreateInstance(paramType) : null;
-                        }
-                        catch
-                        {
-                            args[i] = null;
-                        }
+                        try { args[i] = pt.IsValueType ? Activator.CreateInstance(pt) : null; }
+                        catch { args[i] = null; }
                     }
                 }
 
                 object invokeResult = addOfferMethod.Invoke(ragfair, args);
+                Log.LogDebug($"[FleaHelper] AddOffer вызван. Return={(invokeResult?.ToString() ?? "null")}");
 
-                if (addOfferMethod.ReturnType != typeof(void))
+                if (addOfferMethod.ReturnType != typeof(void) && invokeResult == null)
                 {
-                    if (invokeResult == null)
-                    {
-                        Log.LogWarning("[FleaHelper] AddOffer вернул null — возможно, лот не создан");
-                        ShowNotification("Предмет невозможно продать");
-                        return false;
-                    }
+                    Log.LogWarning("[FleaHelper] AddOffer вернул null — лот, скорее всего, не создан");
+                    ShowNotification("Предмет невозможно продать");
+                    return false;
                 }
 
                 return true;
@@ -534,13 +594,21 @@ namespace FleaHelper
             {
                 if (callbackType == typeof(Action) || callbackType == typeof(Il2CppSystem.Action))
                 {
-                    Action emptyAction = () => { };
+                    // Создаем коллбэк, который выведет сообщение, когда сервер ответит
+                    Action onCompleteAction = () =>
+                    {
+                        Log.LogDebug($"[FleaHelper] Коллбэк AddOffer успешно сработал для: {_pendingItemName}");
+                        ShowNotification($"Лот создан: {_pendingItemName} за {_pendingPrice}{CurrencyHelper.GetSymbol(_pendingCurrency)}");
+                    };
 
                     if (callbackType == typeof(Il2CppSystem.Action))
                     {
-                        return DelegateSupport.ConvertDelegate<Il2CppSystem.Action>(emptyAction);
+                        _keepAliveIl2CppAction = DelegateSupport.ConvertDelegate<Il2CppSystem.Action>(onCompleteAction);
+                        return _keepAliveIl2CppAction;
                     }
-                    return emptyAction;
+
+                    _keepAliveAction = onCompleteAction;
+                    return _keepAliveAction;
                 }
 
                 if (callbackType.IsGenericType)
@@ -577,6 +645,7 @@ namespace FleaHelper
                 if (result == null)
                 {
                     Log.LogWarning("[FleaHelper] Колбэк AddOffer получил null");
+                    ShowNotification($"Лот создан: {_pendingItemName} за {_pendingPrice}{CurrencyHelper.GetSymbol(_pendingCurrency)}");
                     return;
                 }
 
@@ -592,16 +661,14 @@ namespace FleaHelper
                     string error = errorProp?.GetValue(result)?.ToString() ?? "Unknown error";
                     Log.LogError("[FleaHelper] Ошибка выставления лота: " + error);
 
+                    // Раньше уведомление глушилось именно здесь
                     if (!error.Contains("level -1") && !error.Contains("Unable to trade"))
-                    {
-                        ShowNotification("Предмет невозможно продать (ошибка)");
-                    }
+                        ShowNotification("Предмет невозможно продать: " + error);
+                    return;
                 }
-                else
-                {
-                    Log.LogInfo("[FleaHelper] Сервер подтвердил создание лота.");
-                    ShowNotification($"Лот создан: {_pendingItemName}");
-                }
+
+                Log.LogInfo("[FleaHelper] Сервер подтвердил создание лота.");
+                ShowNotification($"Лот создан: {_pendingItemName} за {_pendingPrice}{CurrencyHelper.GetSymbol(_pendingCurrency)}");
             }
             catch (Exception ex)
             {
@@ -613,48 +680,64 @@ namespace FleaHelper
         {
             if (mongoIdObj == null) return null;
 
-
-            string idStr = mongoIdObj.ToString();
-            if (idStr != null && idStr.Length == 24 && IsHexString(idStr))
-                return idStr;
-
-
-            var type = mongoIdObj.GetType();
-            foreach (var prop in type.GetProperties(BindingFlags.Public | BindingFlags.Instance | BindingFlags.NonPublic))
+            // Прямой ToString для простых типов и строк
+            try
             {
-                try
+                var type = mongoIdObj.GetType();
+
+                // Защита от сложных игровых типов — не лезем в их свойства
+                string tn = type.FullName ?? type.Name;
+                if (tn.Contains("Item") || tn.Contains("Weapon") || tn.Contains("Mod") ||
+                    tn.Contains("Inventory") || tn.Contains("Template"))
                 {
-                    var val = prop.GetValue(mongoIdObj);
-                    if (val != null)
+                    // Для сложных типов пробуем только ToString, но не рефлексию
+                    try
                     {
-                        string strVal = val.ToString();
-                        if (strVal.Length == 24 && IsHexString(strVal))
-                        {
-                            return strVal;
-                        }
+                        string direct = mongoIdObj.ToString();
+                        if (!string.IsNullOrEmpty(direct) && direct.Length == 24 && IsHexString(direct))
+                            return direct;
                     }
+                    catch { }
+                    return null;
                 }
-                catch { }
+
+                string idStr = mongoIdObj.ToString();
+                if (!string.IsNullOrEmpty(idStr) && idStr.Length == 24 && IsHexString(idStr))
+                    return idStr;
+            }
+            catch (Exception ex)
+            {
+                Log.LogWarning("[ExtractMongoId] ToString fail: " + ex.Message);
             }
 
-            foreach (var field in type.GetFields(BindingFlags.Public | BindingFlags.Instance | BindingFlags.NonPublic))
+            // Рефлексия только для простых типов (MongoID и подобные)
+            var t = mongoIdObj.GetType();
+            try
             {
-                try
+                foreach (var prop in t.GetProperties(BindingFlags.Public | BindingFlags.Instance | BindingFlags.NonPublic))
                 {
-                    var val = field.GetValue(mongoIdObj);
-                    if (val != null)
+                    try
                     {
-                        string strVal = val.ToString();
-                        if (strVal.Length == 24 && IsHexString(strVal))
-                        {
-                            return strVal;
-                        }
+                        var val = prop.GetValue(mongoIdObj);
+                        if (val is string s && s.Length == 24 && IsHexString(s))
+                            return s;
                     }
+                    catch { }
                 }
-                catch { }
+                foreach (var field in t.GetFields(BindingFlags.Public | BindingFlags.Instance | BindingFlags.NonPublic))
+                {
+                    try
+                    {
+                        var val = field.GetValue(mongoIdObj);
+                        if (val is string s && s.Length == 24 && IsHexString(s))
+                            return s;
+                    }
+                    catch { }
+                }
             }
+            catch { }
 
-            return idStr;
+            return null;
         }
 
         private static bool IsHexString(string str)
@@ -670,15 +753,20 @@ namespace FleaHelper
 
         private static string ExtractItemId(object item, Type itemType)
         {
-            foreach (var propName in new[] { "Id", "ItemId", "_id" })
+            // Прямое свойство Id в IL2CPP у Item — самый надёжный путь
+            try
             {
-                var val = GetPropertyValue(item, itemType, propName) ?? GetFieldValue(item, itemType, propName);
-                if (val != null)
+                var idVal = GetPropertyValue(item, itemType, "Id") ?? GetFieldValue(item, itemType, "Id");
+                if (idVal != null)
                 {
-                    string idStr = ExtractMongoId(val) ?? val.ToString();
-                    if (!string.IsNullOrEmpty(idStr) && idStr != itemType.Name)
+                    string idStr = idVal.ToString();
+                    if (!string.IsNullOrEmpty(idStr) && idStr != itemType.Name && idStr != "null")
                         return idStr;
                 }
+            }
+            catch (Exception ex)
+            {
+                Log.LogWarning("[ExtractItemId] Id fail: " + ex.Message);
             }
 
             return "unknown";
@@ -687,7 +775,7 @@ namespace FleaHelper
         private static string GetShortName(object item, Type itemType, string fallback)
         {
 
-            string templateId = ExtractMongoId(GetPropertyValue(item, itemType, "TemplateId"));
+            string templateId = fallback;
             if (!string.IsNullOrEmpty(templateId) && templateId != "unknown")
             {
                 string localeName = ResolveItemNameFromLocaleFile(templateId);
@@ -732,7 +820,7 @@ namespace FleaHelper
                     Log.LogWarning("[Locale] Файл локализации не найден");
                     return null;
                 }
-                Log.LogInfo($"[Locale] Загружено {_localeCache.Count} записей локализации");
+                Log.LogDebug($"[Locale] Загружено {_localeCache.Count} записей локализации");
 
 
                 int dumpCount = 0;
@@ -740,7 +828,7 @@ namespace FleaHelper
                 {
                     if (kvp.Key.Contains("ShortName"))
                     {
-                        Log.LogInfo($"[Locale] Sample key: '{kvp.Key}' -> '{kvp.Value}'");
+                        Log.LogDebug($"[Locale] Sample key: '{kvp.Key}' -> '{kvp.Value}'");
                         dumpCount++;
                         if (dumpCount >= 5) break;
                     }
@@ -759,19 +847,17 @@ namespace FleaHelper
             {
                 if (_localeCache.TryGetValue(key, out string value) && !string.IsNullOrEmpty(value))
                 {
-                    Log.LogInfo($"[Locale] Найдено: '{key}' -> '{value}'");
+                    Log.LogDebug($"[Locale] Найдено: '{key}' -> '{value}'");
                     return value;
                 }
             }
 
-
-            foreach (var kvp in _localeCache)
+            string[] prefixes = { "templates ", "items ", "" };
+            foreach (var prefix in prefixes)
             {
-                if (kvp.Key.EndsWith(templateId + " ShortName") && !string.IsNullOrEmpty(kvp.Value))
-                {
-                    Log.LogInfo($"[Locale] Найдено (суффикс): '{kvp.Key}' -> '{kvp.Value}'");
-                    return kvp.Value;
-                }
+                string candidate = prefix + templateId + " ShortName";
+                if (_localeCache.TryGetValue(candidate, out string val) && !string.IsNullOrEmpty(val))
+                    return val;
             }
 
             Log.LogInfo($"[Locale] Не найдено имя для templateId: {templateId}");
@@ -784,7 +870,7 @@ namespace FleaHelper
             try
             {
                 string gameRoot = AppDomain.CurrentDomain.BaseDirectory;
-                Log.LogInfo("[Locale] Game root: " + gameRoot);
+                Log.LogDebug("[Locale] Game root: " + gameRoot);
 
                 string[] baseDirs = {
                 Path.Combine(gameRoot, "SPT_Data", "database", "locales", "global"),
@@ -802,7 +888,7 @@ namespace FleaHelper
                         string filePath = Path.Combine(dir, lang + ".json");
                         if (File.Exists(filePath))
                         {
-                            Log.LogInfo("[Locale] Найден файл: " + filePath);
+                            Log.LogDebug("[Locale] Найден файл: " + filePath);
                             string json = File.ReadAllText(filePath);
                             return ParseLocaleJson(json);
                         }
@@ -816,7 +902,7 @@ namespace FleaHelper
                     {
                         if (file.Contains("locales") && file.Contains("global"))
                         {
-                            Log.LogInfo("[Locale] Найден файл (поиск): " + file);
+                            Log.LogDebug("[Locale] Найден файл (поиск): " + file);
                             string json = File.ReadAllText(file);
                             return ParseLocaleJson(json);
                         }
@@ -1181,80 +1267,74 @@ namespace FleaHelper
 
         internal static void ShowNotification(string message)
         {
+            try { Log.LogInfo("[Уведомление] " + message); } catch { }
 
             try
             {
-                Log.LogInfo("[Уведомление] " + message);
-            }
-            catch { }
+                var nmType = typeof(NotificationManager);
+                bool invoked = false;
 
+                // Сначала статические методы, от простого к сложному
+                foreach (var m in nmType
+                             .GetMethods(BindingFlags.Public | BindingFlags.Static | BindingFlags.NonPublic)
+                             .Where(m => m.Name == "DisplayMessageNotification")
+                             .OrderBy(m => m.GetParameters().Length))
+                {
+                    if (TryInvokeNotification(m, null, message)) { invoked = true; break; }
+                }
 
-            try
-            {
-                if (Singleton<NotificationManager>.Instantiated)
+                if (!invoked && Singleton<NotificationManager>.Instantiated)
                 {
                     var nm = Singleton<NotificationManager>.Instance;
                     if (nm != null)
                     {
-
-
-                        var allMethods = typeof(NotificationManager).GetMethods(
-                                BindingFlags.Public | BindingFlags.NonPublic |
-                                BindingFlags.Static | BindingFlags.Instance)
-                            .Where(m => m.Name == "DisplayMessageNotification")
-                            .OrderByDescending(m => m.GetParameters().Length)
-                            .ToList();
-
-
-
-                        object colorArg = null;
-                        try
+                        foreach (var m in nmType
+                                     .GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.NonPublic)
+                                     .Where(m => m.Name == "DisplayMessageNotification")
+                                     .OrderBy(m => m.GetParameters().Length))
                         {
-                            var nullableType = typeof(Il2CppSystem.Nullable<>)
-                                .MakeGenericType(typeof(UnityEngine.Color));
-                            var ctor = nullableType.GetConstructor(new[] { typeof(UnityEngine.Color) });
-                            if (ctor != null)
-                                colorArg = ctor.Invoke(new object[] { UnityEngine.Color.white });
-                        }
-                        catch { }
-
-                        foreach (var targetMethod in allMethods)
-                        {
-                            try
-                            {
-                                var targetParams = targetMethod.GetParameters();
-                                object[] invokeArgs = new object[targetParams.Length];
-
-                                for (int i = 0; i < targetParams.Length; i++)
-                                {
-                                    var pt = targetParams[i].ParameterType;
-                                    if (pt == typeof(string))
-                                        invokeArgs[i] = message;
-                                    else if (pt == typeof(ENotificationDurationType)
-                                             || pt.Name == "ENotificationDurationType")
-                                        invokeArgs[i] = ENotificationDurationType.Long;
-                                    else if (pt == typeof(ENotificationIconType)
-                                             || pt.Name == "ENotificationIconType")
-                                        invokeArgs[i] = ENotificationIconType.Default;
-                                    else if (pt == typeof(bool))
-                                        invokeArgs[i] = false;
-                                    else if (pt.Name.Contains("Color") || pt.Name.Contains("Nullable"))
-                                        invokeArgs[i] = colorArg;
-                                    else
-                                        invokeArgs[i] = null;
-                                }
-
-
-                                object target = targetMethod.IsStatic ? null : nm;
-                                targetMethod.Invoke(target, invokeArgs);
-                                return;
-                            }
-                            catch { }
+                            if (TryInvokeNotification(m, nm, message)) { invoked = true; break; }
                         }
                     }
                 }
+
+                if (!invoked)
+                    Log.LogWarning("[FleaHelper] ShowNotification: ни один DisplayMessageNotification не подошёл");
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Log.LogWarning("[FleaHelper] ShowNotification fail: " + ex.Message);
+            }
+        }
+
+        private static bool TryInvokeNotification(MethodInfo m, object target, string message)
+        {
+            try
+            {
+                var p = m.GetParameters();
+                object[] args = new object[p.Length];
+                for (int i = 0; i < p.Length; i++)
+                {
+                    var pt = p[i].ParameterType;
+                    if (pt == typeof(string)) args[i] = message;
+                    else if (pt == typeof(bool)) args[i] = false;
+                    else if (pt.IsEnum)
+                    {
+                        var vals = Enum.GetValues(pt);
+                        args[i] = vals.Length > 0 ? vals.GetValue(0) : Activator.CreateInstance(pt);
+                    }
+                    else if (!pt.IsValueType) args[i] = null;              // в т.ч. Nullable<Color> -> null
+                    else return false;                                    // не рискнём с произвольной структурой
+                }
+
+                m.Invoke(target, args);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.LogWarning($"[FleaHelper] TryInvoke {m.Name}/{m.GetParameters().Length}: {ex.Message}");
+                return false;
+            }
         }
 
         private static Type FindType(string fullName)

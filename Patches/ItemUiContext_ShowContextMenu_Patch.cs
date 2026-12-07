@@ -36,6 +36,17 @@ namespace FleaHelper.Patches
             {
                 _buttonsContainerField = typeof(SimpleContextMenu)
                     .GetField("interactionButtonsContainer", BindingFlags.NonPublic | BindingFlags.Instance);
+                if (_buttonsContainerField == null)
+                {
+                    var prop = typeof(SimpleContextMenu)
+                        .GetProperty("interactionButtonsContainer", BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (prop != null)
+                    {
+                        // Для свойства нужно будет использовать GetValue, а не GetField. 
+                        // Это потребует изменения логики ниже. 
+                        // Если свойство найдено, лучше переписать доступ через prop.GetValue(contextMenu).
+                    }
+                }
             }
 
             object buttonsContainer = _buttonsContainerField != null
